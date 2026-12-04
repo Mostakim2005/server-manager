@@ -58,7 +58,9 @@ const (
 	nifIcon        = 0x00000002
 	nifTip         = 0x00000004
 	mfString       = 0x00000000
+	mfGrayed       = 0x00000001
 	mfChecked      = 0x00000008
+	mfPopup        = 0x00000010
 	mfSeparator    = 0x00000800
 	tpmBottomAlign = 0x0020
 	tpmLeftAlign   = 0x0000
@@ -71,6 +73,9 @@ const (
 	cmdInstallShort  = 1002
 	cmdQuit          = 1003
 	cmdToggleStartup = 1004
+	cmdStopAll       = 1005
+	cmdStartAll      = 1006
+	cmdDynamicBase   = 2000
 )
 
 type notifyIconData struct {
@@ -109,22 +114,22 @@ type msg struct {
 	pt      point
 }
 
-// Callbacks wires Windows System Tray menu clicks into the daemon.
-type Callbacks struct {
-	DashboardURL     string
-	OnInstallDesktop func()
-	IsStartupEnabled func() bool
-	OnToggleStartup  func(enable bool)
-	OnQuit           func()
+type menuAction struct {
+	kind      string // "start" | "stop" | "startup_toggle"
+	serviceID string
+	enable    bool
 }
+
+var (
+	activeCallbacks   Callbacks
+	activeMenuActions []menuAction
+)
 
 // Controller manages the Win32 System Tray message loop without CGO.
 type Controller struct {
 	mu   sync.Mutex
 	hwnd uintptr
 }
-
-var activeCallbacks Callbacks
 
 // OpenDashboard launches the Web UI in Edge/Chrome --app= standalone window, falling back to default browser.
 func OpenDashboard(url string) error {
@@ -230,7 +235,8 @@ func wndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case wmCommand:
-		switch int(wParam & 0xffff) {
+		cmdID := int(wParam & 0xffff)
+		switch cmdID {
 		case cmdOpenUI:
 			_ = OpenDashboard(activeCallbacks.DashboardURL)
 		case cmdInstallShort:
@@ -242,11 +248,40 @@ func wndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 				enabled := activeCallbacks.IsStartupEnabled != nil && activeCallbacks.IsStartupEnabled()
 				go activeCallbacks.OnToggleStartup(!enabled)
 			}
+		case cmdStopAll:
+			if activeCallbacks.OnStopAllServices != nil {
+				go activeCallbacks.OnStopAllServices()
+			}
+		case cmdStartAll:
+			if activeCallbacks.OnStartAllServices != nil {
+				go activeCallbacks.OnStartAllServices()
+			}
 		case cmdQuit:
 			if activeCallbacks.OnQuit != nil {
 				go activeCallbacks.OnQuit()
 			}
 			procDestroyWindow.Call(hwnd)
+		default:
+			if cmdID >= cmdDynamicBase {
+				idx := cmdID - cmdDynamicBase
+				if idx >= 0 && idx < len(activeMenuActions) {
+					act := activeMenuActions[idx]
+					switch act.kind {
+					case "stop":
+						if activeCallbacks.OnStopService != nil {
+							go activeCallbacks.OnStopService(act.serviceID)
+						}
+					case "start":
+						if activeCallbacks.OnStartService != nil {
+							go activeCallbacks.OnStartService(act.serviceID)
+						}
+					case "startup_toggle":
+						if activeCallbacks.OnToggleServiceStartup != nil {
+							go activeCallbacks.OnToggleServiceStartup(act.serviceID, act.enable)
+						}
+					}
+				}
+			}
 		}
 		return 0
 	case wmDestroy:
@@ -257,6 +292,11 @@ func wndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 	return ret
 }
 
+func appendMenuItem(menu uintptr, flags uintptr, id uintptr, text string) {
+	ptr, _ := syscall.UTF16PtrFromString(text)
+	procAppendMenuW.Call(menu, flags, id, uintptr(unsafe.Pointer(ptr)))
+}
+
 func showContextMenu(hwnd uintptr) {
 	hMenu, _, _ := procCreatePopupMenu.Call()
 	if hMenu == 0 {
@@ -264,23 +304,123 @@ func showContextMenu(hwnd uintptr) {
 	}
 	defer procDestroyMenu.Call(hMenu)
 
-	lblOpen, _ := syscall.UTF16PtrFromString("Open Server Manager UI")
-	lblShort, _ := syscall.UTF16PtrFromString("Create / Refresh Desktop Shortcut")
-	lblStartup, _ := syscall.UTF16PtrFromString("Run Server Manager at Windows Startup")
-	lblQuit, _ := syscall.UTF16PtrFromString("Quit Server Manager")
+	activeMenuActions = nil
+	nextActionID := func(act menuAction) uintptr {
+		id := cmdDynamicBase + len(activeMenuActions)
+		activeMenuActions = append(activeMenuActions, act)
+		return uintptr(id)
+	}
+
+	appendMenuItem(hMenu, mfString, cmdOpenUI, "Open Server Manager UI")
+
+	if activeCallbacks.ListServices != nil {
+		items := activeCallbacks.ListServices()
+		var runningItems []ServiceMenuItem
+		var startableCount int
+		var startupItems []ServiceMenuItem
+		for _, it := range items {
+			if it.Running {
+				runningItems = append(runningItems, it)
+			} else if !it.MissingDeps {
+				startableCount++
+			}
+			if it.StartupAllowed {
+				startupItems = append(startupItems, it)
+			}
+		}
+
+		procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
+
+		// 1. Running Services submenu (1-click Stop + Stop All)
+		hRunningSub, _, _ := procCreatePopupMenu.Call()
+		if hRunningSub != 0 {
+			if len(runningItems) == 0 {
+				appendMenuItem(hRunningSub, mfString|mfGrayed, 0, "(No services running)")
+			} else {
+				for _, it := range runningItems {
+					id := nextActionID(menuAction{kind: "stop", serviceID: it.ID})
+					appendMenuItem(hRunningSub, mfString, id, "Stop "+it.Label)
+				}
+			}
+			procAppendMenuW.Call(hRunningSub, mfSeparator, 0, 0)
+			stopAllFlags := uintptr(mfString)
+			if len(runningItems) == 0 || activeCallbacks.OnStopAllServices == nil {
+				stopAllFlags |= mfGrayed
+			}
+			appendMenuItem(hRunningSub, stopAllFlags, cmdStopAll, fmt.Sprintf("Stop All Running Services (%d)", len(runningItems)))
+			appendMenuItem(hMenu, mfString|mfPopup, hRunningSub, fmt.Sprintf("Running Services (%d)", len(runningItems)))
+		}
+
+		// 2. All Services submenu (Start / Stop individual + Start All / Stop All)
+		hAllSub, _, _ := procCreatePopupMenu.Call()
+		if hAllSub != 0 {
+			startAllFlags := uintptr(mfString)
+			if startableCount == 0 || activeCallbacks.OnStartAllServices == nil {
+				startAllFlags |= mfGrayed
+			}
+			appendMenuItem(hAllSub, startAllFlags, cmdStartAll, fmt.Sprintf("Start All Stopped Services (%d)", startableCount))
+
+			stopAllFlags := uintptr(mfString)
+			if len(runningItems) == 0 || activeCallbacks.OnStopAllServices == nil {
+				stopAllFlags |= mfGrayed
+			}
+			appendMenuItem(hAllSub, stopAllFlags, cmdStopAll, fmt.Sprintf("Stop All Running Services (%d)", len(runningItems)))
+			procAppendMenuW.Call(hAllSub, mfSeparator, 0, 0)
+
+			if len(items) == 0 {
+				appendMenuItem(hAllSub, mfString|mfGrayed, 0, "(No services discovered)")
+			} else {
+				for _, it := range items {
+					if it.Running {
+						id := nextActionID(menuAction{kind: "stop", serviceID: it.ID})
+						appendMenuItem(hAllSub, mfString|mfChecked, id, it.Label+"  (Click to Stop)")
+					} else if it.MissingDeps {
+						appendMenuItem(hAllSub, mfString|mfGrayed, 0, it.Label+"  (Missing Deps)")
+					} else {
+						id := nextActionID(menuAction{kind: "start", serviceID: it.ID})
+						appendMenuItem(hAllSub, mfString, id, it.Label+"  (Click to Start)")
+					}
+				}
+			}
+			appendMenuItem(hMenu, mfString|mfPopup, hAllSub, fmt.Sprintf("All Services (%d)", len(items)))
+		}
+
+		// 3. Start with Windows submenu (enable/disable Windows Startup per service)
+		hStartupSub, _, _ := procCreatePopupMenu.Call()
+		if hStartupSub != 0 {
+			if len(startupItems) == 0 {
+				appendMenuItem(hStartupSub, mfString|mfGrayed, 0, "(No startup-capable services)")
+			} else {
+				for _, it := range startupItems {
+					id := nextActionID(menuAction{
+						kind:      "startup_toggle",
+						serviceID: it.ID,
+						enable:    !it.StartupEnabled,
+					})
+					flags := uintptr(mfString)
+					if it.StartupEnabled {
+						flags |= mfChecked
+					}
+					appendMenuItem(hStartupSub, flags, id, it.Label)
+				}
+			}
+			appendMenuItem(hMenu, mfString|mfPopup, hStartupSub, "Start with Windows")
+		}
+	}
+
+	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
 
 	var startupFlags uintptr = mfString
 	if activeCallbacks.IsStartupEnabled != nil && activeCallbacks.IsStartupEnabled() {
 		startupFlags |= mfChecked
 	}
 
-	procAppendMenuW.Call(hMenu, mfString, cmdOpenUI, uintptr(unsafe.Pointer(lblOpen)))
-	procAppendMenuW.Call(hMenu, mfString, cmdInstallShort, uintptr(unsafe.Pointer(lblShort)))
+	appendMenuItem(hMenu, mfString, cmdInstallShort, "Create / Refresh Desktop Shortcut")
 	if activeCallbacks.OnToggleStartup != nil {
-		procAppendMenuW.Call(hMenu, startupFlags, cmdToggleStartup, uintptr(unsafe.Pointer(lblStartup)))
+		appendMenuItem(hMenu, startupFlags, cmdToggleStartup, "Run Server Manager at Windows Startup")
 	}
 	procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
-	procAppendMenuW.Call(hMenu, mfString, cmdQuit, uintptr(unsafe.Pointer(lblQuit)))
+	appendMenuItem(hMenu, mfString, cmdQuit, "Quit Server Manager")
 
 	var pt point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))

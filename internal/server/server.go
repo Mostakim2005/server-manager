@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -1209,7 +1210,23 @@ func RunForegroundDaemon(addr string, openUI bool, withTray bool) int {
 			OnToggleStartup: func(enable bool) {
 				_, _ = d.StartupManager.SetSelfEnabled(enable)
 			},
-			OnQuit: triggerStop,
+			ListServices: d.TrayMenuItems,
+			OnStartService: func(id string) {
+				if entry, ok := d.findService(id); ok {
+					_, _ = d.Supervisor.Start(entry)
+				}
+			},
+			OnStopService: func(id string) {
+				if entry, ok := d.findService(id); ok {
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					_, _ = d.Supervisor.Stop(ctx, entry)
+					cancel()
+				}
+			},
+			OnStartAllServices:     d.StartAllTrayServices,
+			OnStopAllServices:      d.StopAllTrayServices,
+			OnToggleServiceStartup: d.ToggleTrayServiceStartup,
+			OnQuit:                 triggerStop,
 		})
 	}
 
@@ -1232,6 +1249,102 @@ func RunForegroundDaemon(addr string, openUI bool, withTray bool) int {
 	_ = d.Shutdown(ctx)
 	cancel()
 	return 0
+}
+
+// BuildTrayMenuItems formats visible non-utility services into sorted System Tray rows.
+func BuildTrayMenuItems(
+	services []discovery.ServiceEntry,
+	runtimeMap map[string]supervisor.RuntimeStatus,
+	startupMap map[string]startup.Status,
+) []tray.ServiceMenuItem {
+	items := make([]tray.ServiceMenuItem, 0, len(services))
+	for _, s := range services {
+		if s.IsUtility || s.HiddenDuplicate {
+			continue
+		}
+		label := s.Name
+		if len(s.Ports) > 0 {
+			label = fmt.Sprintf("%s (:%d)", s.Name, s.Ports[0])
+		}
+		rt := runtimeMap[s.ID]
+		st := startupMap[s.ID]
+		running := rt.State == "running" || rt.State == "running_external"
+		items = append(items, tray.ServiceMenuItem{
+			ID:             s.ID,
+			Label:          label,
+			Running:        running,
+			StartupEnabled: st.Enabled,
+			StartupAllowed: st.Supported && st.CanToggle,
+			MissingDeps:    s.MissingDeps,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		li := strings.ToLower(items[i].Label)
+		lj := strings.ToLower(items[j].Label)
+		if li == lj {
+			return items[i].ID < items[j].ID
+		}
+		return li < lj
+	})
+	return items
+}
+
+// TrayMenuItems returns live service & startup status formatted for the System Tray menu.
+func (d *Daemon) TrayMenuItems() []tray.ServiceMenuItem {
+	d.mu.RLock()
+	services := append([]discovery.ServiceEntry(nil), d.Services...)
+	d.mu.RUnlock()
+	runtimeMap := d.Supervisor.StatusMap(services)
+	startupMap, _ := d.StartupManager.Snapshot(services)
+	return BuildTrayMenuItems(services, runtimeMap, startupMap)
+}
+
+// StartAllTrayServices starts all stopped, runnable non-utility services from the tray.
+func (d *Daemon) StartAllTrayServices() {
+	d.mu.RLock()
+	services := append([]discovery.ServiceEntry(nil), d.Services...)
+	d.mu.RUnlock()
+	runtimeMap := d.Supervisor.StatusMap(services)
+	for _, s := range services {
+		if s.IsUtility || s.HiddenDuplicate || s.MissingDeps {
+			continue
+		}
+		rt := runtimeMap[s.ID]
+		if rt.State == "running" || rt.State == "running_external" {
+			continue
+		}
+		_, _ = d.Supervisor.Start(s)
+	}
+}
+
+// StopAllTrayServices stops all currently running non-utility services from the tray.
+func (d *Daemon) StopAllTrayServices() {
+	d.mu.RLock()
+	services := append([]discovery.ServiceEntry(nil), d.Services...)
+	d.mu.RUnlock()
+	runtimeMap := d.Supervisor.StatusMap(services)
+	for _, s := range services {
+		if s.IsUtility || s.HiddenDuplicate {
+			continue
+		}
+		rt := runtimeMap[s.ID]
+		if rt.State != "running" && rt.State != "running_external" {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, _ = d.Supervisor.Stop(ctx, s)
+		cancel()
+	}
+}
+
+// ToggleTrayServiceStartup toggles a service's Windows Startup shortcut from the tray.
+func (d *Daemon) ToggleTrayServiceStartup(id string, enable bool) {
+	entry, ok := d.findService(id)
+	if !ok {
+		return
+	}
+	_, _ = d.StartupManager.SetServiceEnabled(entry, enable)
+	d.Supervisor.EmitStatus(id)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

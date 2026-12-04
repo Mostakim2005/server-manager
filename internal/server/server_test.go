@@ -11,6 +11,9 @@ import (
 	"testing"
 
 	"github.com/Mostakim2005/server-manager/internal/config"
+	"github.com/Mostakim2005/server-manager/internal/discovery"
+	"github.com/Mostakim2005/server-manager/internal/startup"
+	"github.com/Mostakim2005/server-manager/internal/supervisor"
 )
 
 func TestDaemonSecurityAndStateEndpoints(t *testing.T) {
@@ -212,5 +215,33 @@ func TestDaemonSecurityAndStateEndpoints(t *testing.T) {
 	h.ServeHTTP(rwReady, reqReady)
 	if rwReady.Code != http.StatusOK {
 		t.Fatalf("expected 200 on /ready, got %d: %s", rwReady.Code, rwReady.Body.String())
+	}
+}
+
+func TestBuildTrayMenuItemsFilteringAndState(t *testing.T) {
+	services := []discovery.ServiceEntry{
+		{ID: "util-ci", Name: "Local CI", IsUtility: true},
+		{ID: "dup-lan", Name: "Rag LAN", HiddenDuplicate: true, Ports: []int{27130}},
+		{ID: "reg-ragmanager", Name: "Rag Manager", Ports: []int{27130}},
+		{ID: "reg-cloudmanager", Name: "Cloud Manager", Ports: []int{59432}},
+	}
+	runtimeMap := map[string]supervisor.RuntimeStatus{
+		"reg-ragmanager":   {ServiceID: "reg-ragmanager", State: "running_external"},
+		"reg-cloudmanager": {ServiceID: "reg-cloudmanager", State: "stopped"},
+	}
+	startupMap := map[string]startup.Status{
+		"reg-ragmanager":   {Supported: true, CanToggle: true, Enabled: false},
+		"reg-cloudmanager": {Supported: true, CanToggle: true, Enabled: true},
+	}
+
+	items := BuildTrayMenuItems(services, runtimeMap, startupMap)
+	if len(items) != 2 {
+		t.Fatalf("expected 2 visible menu items, got %d: %+v", len(items), items)
+	}
+	if items[0].ID != "reg-cloudmanager" || items[0].Label != "Cloud Manager (:59432)" || items[0].Running || !items[0].StartupEnabled || !items[0].StartupAllowed {
+		t.Fatalf("unexpected first item: %+v", items[0])
+	}
+	if items[1].ID != "reg-ragmanager" || items[1].Label != "Rag Manager (:27130)" || !items[1].Running || items[1].StartupEnabled || !items[1].StartupAllowed {
+		t.Fatalf("unexpected second item: %+v", items[1])
 	}
 }

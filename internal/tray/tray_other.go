@@ -4,15 +4,6 @@ package tray
 
 import "errors"
 
-// Callbacks wires tray events on Windows.
-type Callbacks struct {
-	DashboardURL     string
-	OnInstallDesktop func()
-	IsStartupEnabled func() bool
-	OnToggleStartup  func(enable bool)
-	OnQuit           func()
-}
-
 // Controller is a stub on non-Windows platforms.
 type Controller struct{}
 
