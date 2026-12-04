@@ -381,7 +381,7 @@ func (m *Manager) ShutdownAll() {
 	}
 }
 
-// LaunchDetached spawns a service silently in the background (for Windows Startup shortcuts) and exits immediately.
+// LaunchDetached spawns a service silently in the background (for Windows Startup shortcuts or offline CLI starts) and exits immediately.
 func LaunchDetached(entry discovery.ServiceEntry, logPath string) (int, error) {
 	if strings.TrimSpace(entry.StartCmd) == "" && strings.TrimSpace(entry.ScriptPath) == "" {
 		return 0, fmt.Errorf("service %q has no start command or script path", entry.Name)
@@ -391,24 +391,36 @@ func LaunchDetached(entry discovery.ServiceEntry, logPath string) (int, error) {
 			return 0, nil
 		}
 	}
-	cmd, err := prepareServiceCmd(entry)
-	if err != nil {
-		return 0, err
-	}
-	var logFile *os.File
-	if strings.TrimSpace(logPath) != "" {
-		if mkErr := os.MkdirAll(filepath.Dir(logPath), 0o700); mkErr == nil {
-			if f, oerr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); oerr == nil {
-				logFile = f
-				cmd.Stdout = f
-				cmd.Stderr = f
+	startWithBreakaway := func(tryBreakaway bool) (*exec.Cmd, *os.File, error) {
+		cmd, err := prepareServiceCmdWithBreakaway(entry, tryBreakaway)
+		if err != nil {
+			return nil, nil, err
+		}
+		var logFile *os.File
+		if strings.TrimSpace(logPath) != "" {
+			if mkErr := os.MkdirAll(filepath.Dir(logPath), 0o700); mkErr == nil {
+				if f, oerr := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); oerr == nil {
+					logFile = f
+					cmd.Stdout = f
+					cmd.Stderr = f
+				}
 			}
 		}
-	}
-	if err := cmd.Start(); err != nil {
-		if logFile != nil {
-			_ = logFile.Close()
+		if err := cmd.Start(); err != nil {
+			if logFile != nil {
+				_ = logFile.Close()
+			}
+			return nil, nil, err
 		}
+		return cmd, logFile, nil
+	}
+
+	cmd, logFile, err := startWithBreakaway(true)
+	if err != nil && runtime.GOOS == "windows" {
+		// Nested Job Objects without JOB_OBJECT_LIMIT_BREAKAWAY_OK deny CREATE_BREAKAWAY_FROM_JOB.
+		cmd, logFile, err = startWithBreakaway(false)
+	}
+	if err != nil {
 		return 0, fmt.Errorf("launch %s: %w", entry.Name, err)
 	}
 	if logFile != nil {
@@ -423,11 +435,15 @@ func LaunchDetached(entry discovery.ServiceEntry, logPath string) (int, error) {
 }
 
 func prepareServiceCmd(entry discovery.ServiceEntry) (*exec.Cmd, error) {
+	return prepareServiceCmdWithBreakaway(entry, false)
+}
+
+func prepareServiceCmdWithBreakaway(entry discovery.ServiceEntry, tryBreakaway bool) (*exec.Cmd, error) {
 	cmd, err := buildExecCommand(entry)
 	if err != nil {
 		return nil, err
 	}
-	configureHiddenCmd(cmd)
+	configureDetachedCmd(cmd, tryBreakaway)
 	if entry.WorkingDir != "" {
 		cmd.Dir = entry.WorkingDir
 	}

@@ -12,8 +12,16 @@ import (
 )
 
 func configureHiddenCmd(cmd *exec.Cmd) {
+	configureDetachedCmd(cmd, false)
+}
+
+func configureDetachedCmd(cmd *exec.Cmd, tryBreakaway bool) {
+	flags := uint32(windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP)
+	if tryBreakaway {
+		flags |= windows.CREATE_BREAKAWAY_FROM_JOB
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP,
+		CreationFlags: flags,
 	}
 }
 

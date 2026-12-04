@@ -8,6 +8,10 @@ import (
 )
 
 func configureHiddenCmd(cmd *exec.Cmd) {
+	configureDetachedCmd(cmd, false)
+}
+
+func configureDetachedCmd(cmd *exec.Cmd, _ bool) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 

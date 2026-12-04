@@ -185,7 +185,24 @@ func Run(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 		var st supervisor.RuntimeStatus
 		var err error
 		if verb == "start" {
-			st, err = sup.Start(*match)
+			safeID := startup.SanitizeShortcutBase(id)
+			if safeID == "" {
+				safeID = "service"
+			}
+			logPath := filepath.Join(paths.LogsDir, "service-"+safeID+".log")
+			var pid int
+			pid, err = supervisor.LaunchDetached(*match, logPath)
+			if err != nil {
+				fmt.Fprintf(stderr, "%v\n", err)
+				return 1
+			}
+			st = sup.StatusFor(*match, nil)
+			if pid > 0 {
+				st.PID = pid
+				if st.State == "stopped" {
+					st.State = "running_external"
+				}
+			}
 		} else {
 			st, err = sup.Stop(context.Background(), *match)
 		}
