@@ -30,7 +30,7 @@
   * `CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o build/server-manager.exe ./cmd/server-manager`
 * **Smoke Test:** `server-manager health --json` and `server-manager list --json`
 * **Structure & Hygiene:** `python scripts/validate-repo.py`
-* **Doc Impact Check:** `python "%USERPROFILE%\.agent-templates\skills\repo-sync\scripts\doc_graph.py" impact --git-diff .`
+* **Doc Impact Check:** `python "%USERPROFILE%\.agent-framework\skills\repo-sync\scripts\doc_graph.py" impact --git-diff .`
 
 ## 4. Repository Layout
 * `cmd/ServerManager/` — windowless (`-H=windowsgui`) tray/GUI entrypoint, `--launch-service` hidden boot runner, and `--app=` launcher
